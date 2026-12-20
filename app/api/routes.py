@@ -32,7 +32,7 @@ class RequestIn(BaseModel):
     email: str | None = None
     phone: str | None = None
     company_name: str | None = None
-    message: str = Field(min_length=1, max_length=5000)
+    message: str = Field(default="", max_length=5000)
     services: list[str] = Field(default_factory=list)
     budget_range: str | None = None
     preferred_contact: str | None = None
@@ -41,13 +41,18 @@ class RequestIn(BaseModel):
     utm_source: str | None = None
     website_url: str | None = None
 
-    @field_validator("name", "message")
+    @field_validator("name")
     @classmethod
     def strip_required(cls, value: str) -> str:
         text = value.strip()
         if not text:
             raise ValueError("This field is required")
         return text
+
+    @field_validator("message", mode="before")
+    @classmethod
+    def normalize_message(cls, value: object) -> str:
+        return "" if value is None else str(value).strip()
 
     @field_validator("email", mode="before")
     @classmethod
