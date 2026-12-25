@@ -1,30 +1,54 @@
-import csv
-import io
+import hashlib
+import hmac
 import json
+import time
+from collections import deque
 from collections.abc import AsyncGenerator
-from datetime import datetime
-from uuid import UUID
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.inbox_auth import require_inbox_token
+from app.config import sync_settings
 from app.db.models import SiteRequest, StoredEmail
-from app.notify import schedule_forward
+from app.sync import client_code, run_sync_and_purge
 
 router = APIRouter(prefix="/api")
 
-LEAD_STATUSES = {
-    "New",
-    "Contacted",
-    "Call Booked",
-    "Proposal Sent",
-    "Won",
-    "Lost",
-}
+_FAILED_AUTH_WINDOW_SECONDS = 60
+_MAX_FAILED_AUTH_ATTEMPTS = 5
+_failed_auth_times: deque[float] = deque()
+
+
+def _secret_matches(provided: str, expected: str) -> bool:
+    if not provided or not expected:
+        return False
+    return hmac.compare_digest(
+        hashlib.sha256(provided.encode()).digest(),
+        hashlib.sha256(expected.encode()).digest(),
+    )
+
+
+async def require_sync_secret(authorization: Annotated[str | None, Header()] = None) -> None:
+    now = time.monotonic()
+    while _failed_auth_times and (now - _failed_auth_times[0]) > _FAILED_AUTH_WINDOW_SECONDS:
+        _failed_auth_times.popleft()
+    if len(_failed_auth_times) >= _MAX_FAILED_AUTH_ATTEMPTS:
+        raise HTTPException(status_code=429, detail="Too many failed attempts")
+
+    provided = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        provided = authorization[7:].strip()
+    if not _secret_matches(provided, sync_settings.SYNC_JOB_SECRET):
+        _failed_auth_times.append(now)
+        raise HTTPException(
+            status_code=401,
+            detail="Sync secret required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 
 class RequestIn(BaseModel):
@@ -67,7 +91,17 @@ class RequestIn(BaseModel):
             raise ValueError("Enter a valid email")
         return email
 
-    @field_validator("phone", "company_name", "budget_range", "preferred_contact", "timezone", "source_page", "utm_source", "website_url", mode="before")
+    @field_validator(
+        "phone",
+        "company_name",
+        "budget_range",
+        "preferred_contact",
+        "timezone",
+        "source_page",
+        "utm_source",
+        "website_url",
+        mode="before",
+    )
     @classmethod
     def blank_to_none(cls, value: object) -> str | None:
         if value is None:
@@ -104,56 +138,6 @@ class RequestIn(BaseModel):
         return self
 
 
-class RequestPatch(BaseModel):
-    lead_status: str | None = None
-    notes: str | None = None
-
-    @field_validator("lead_status")
-    @classmethod
-    def check_status(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        if value not in LEAD_STATUSES:
-            allowed = ", ".join(sorted(LEAD_STATUSES))
-            raise ValueError(f"lead_status must be one of: {allowed}")
-        return value
-
-    @field_validator("notes")
-    @classmethod
-    def clean_notes(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        return value.strip()
-
-
-class EmailOut(BaseModel):
-    id: UUID
-    address: str
-    name: str
-    created_at: datetime
-
-    model_config = ConfigDict(from_attributes=True)
-
-
-class RequestOut(BaseModel):
-    id: UUID
-    name: str
-    email: str | None
-    message: str
-    status: str
-    created_at: datetime
-    company_name: str | None = None
-    phone: str | None = None
-    services: list[str] = Field(default_factory=list)
-    budget_range: str | None = None
-    preferred_contact: str | None = None
-    timezone: str | None = None
-    source_page: str | None = None
-    utm_source: str | None = None
-    lead_status: str = "New"
-    notes: str | None = None
-
-
 async def get_session() -> AsyncGenerator[AsyncSession, None]:
     from main import app
 
@@ -162,109 +146,11 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
-def to_out(row: SiteRequest) -> RequestOut:
-    services: list[str] = []
-    if row.services:
-        try:
-            parsed = json.loads(row.services)
-        except json.JSONDecodeError:
-            parsed = None
-        if isinstance(parsed, list):
-            services = [str(item) for item in parsed]
-    return RequestOut(
-        id=row.id,
-        name=row.name,
-        email=row.email,
-        message=row.message,
-        status=row.status,
-        created_at=row.created_at,
-        company_name=row.company_name,
-        phone=row.phone,
-        services=services,
-        budget_range=row.budget_range,
-        preferred_contact=row.preferred_contact,
-        timezone=row.timezone,
-        source_page=row.source_page,
-        utm_source=row.utm_source,
-        lead_status=row.lead_status or "New",
-        notes=row.notes,
-    )
-
-
-def lead_payload(row: SiteRequest) -> dict[str, object]:
-    body = to_out(row)
-    return body.model_dump(mode="json")
-
-
-@router.get("/emails", response_model=list[EmailOut], dependencies=[Depends(require_inbox_token)])
-async def list_emails(session: AsyncSession = Depends(get_session)) -> list[StoredEmail]:
-    result = await session.execute(select(StoredEmail).order_by(StoredEmail.created_at.desc()))
-    return list(result.scalars().all())
-
-
-@router.get("/requests", response_model=list[RequestOut], dependencies=[Depends(require_inbox_token)])
-async def list_requests(session: AsyncSession = Depends(get_session)) -> list[RequestOut]:
-    result = await session.execute(select(SiteRequest).order_by(SiteRequest.created_at.desc()))
-    return [to_out(row) for row in result.scalars().all()]
-
-
-@router.get("/requests/export.csv", dependencies=[Depends(require_inbox_token)])
-async def export_requests(session: AsyncSession = Depends(get_session)) -> Response:
-    result = await session.execute(select(SiteRequest).order_by(SiteRequest.created_at.desc()))
-    rows = list(result.scalars().all())
-    buffer = io.StringIO()
-    buffer.write("\ufeff")
-    writer = csv.writer(buffer)
-    writer.writerow(
-        [
-            "Date",
-            "Status",
-            "Name",
-            "Company",
-            "Phone",
-            "Email",
-            "Services",
-            "Budget",
-            "Preferred contact",
-            "Timezone",
-            "Source",
-            "Campaign",
-            "Message",
-            "Notes",
-        ]
-    )
-    for row in rows:
-        body = to_out(row)
-        writer.writerow(
-            [
-                body.created_at.isoformat(),
-                body.lead_status,
-                body.name,
-                body.company_name or "",
-                body.phone or "",
-                body.email or "",
-                ", ".join(body.services),
-                body.budget_range or "",
-                body.preferred_contact or "",
-                body.timezone or "",
-                body.source_page or "",
-                body.utm_source or "",
-                body.message,
-                body.notes or "",
-            ]
-        )
-    return Response(
-        content=buffer.getvalue(),
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": 'attachment; filename="pinakalp-requests.csv"'},
-    )
-
-
 @router.post("/requests", response_model=None)
 async def create_request(
     payload: RequestIn,
     session: AsyncSession = Depends(get_session),
-) -> Response | RequestOut:
+) -> JSONResponse:
     if payload.website_url:
         return JSONResponse(status_code=200, content={"ok": True})
 
@@ -299,28 +185,15 @@ async def create_request(
         await session.rollback()
         raise HTTPException(status_code=400, detail="Could not store that request") from exc
     await session.refresh(row)
-    schedule_forward(lead_payload(row))
-    return JSONResponse(status_code=201, content=to_out(row).model_dump(mode="json"))
+    return JSONResponse(
+        status_code=201,
+        content={"ok": True, "client_id": client_code(row.id)},
+    )
 
 
-@router.patch(
-    "/requests/{request_id}",
-    response_model=RequestOut,
-    dependencies=[Depends(require_inbox_token)],
-)
-async def update_request(
-    request_id: UUID,
-    payload: RequestPatch,
-    session: AsyncSession = Depends(get_session),
-) -> RequestOut:
-    result = await session.execute(select(SiteRequest).where(SiteRequest.id == request_id))
-    row = result.scalar_one_or_none()
-    if row is None:
-        raise HTTPException(status_code=404, detail="Request not found")
-    if payload.lead_status is not None:
-        row.lead_status = payload.lead_status
-    if payload.notes is not None:
-        row.notes = payload.notes or None
-    await session.commit()
-    await session.refresh(row)
-    return to_out(row)
+@router.post("/internal/sync-leads", dependencies=[Depends(require_sync_secret)])
+async def trigger_lead_sync() -> dict[str, int | bool]:
+    """Protected manual/cron trigger for the hourly sync+digest+purge job. Returns counts only."""
+    from main import app
+
+    return await run_sync_and_purge(app.state.postgres.session())

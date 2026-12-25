@@ -1,4 +1,6 @@
-from sqlalchemy import Text
+from datetime import datetime
+
+from sqlalchemy import DateTime, Integer, Text
 from sqlmodel import Field
 
 from app.db.base import Entity
@@ -28,3 +30,18 @@ class SiteRequest(Entity, table=True):
     utm_source: str | None = Field(default=None, max_length=200)
     lead_status: str = Field(default="New", max_length=32)
     notes: str | None = Field(default=None, sa_type=Text)
+    synced_to_sheet_at: datetime | None = Field(
+        default=None,
+        sa_type=DateTime(timezone=True),
+        index=True,
+    )
+    summary_emailed_at: datetime | None = Field(
+        default=None,
+        sa_type=DateTime(timezone=True),
+    )
+    sync_attempts: int = Field(
+        default=0,
+        sa_type=Integer,
+        sa_column_kwargs={"server_default": "0", "nullable": False},
+    )
+    last_sync_error: str | None = Field(default=None, sa_type=Text)
