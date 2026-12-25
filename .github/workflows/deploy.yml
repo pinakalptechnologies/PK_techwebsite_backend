@@ -1,0 +1,35 @@
+name: Deploy API
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pinakalp-backend
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Publish backend
+        env:
+          SSH_KEY: ${{ secrets.PINAKALP_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/pinakalp_deploy
+          chmod 600 ~/.ssh/pinakalp_deploy
+          ssh-keyscan -H 103.180.237.81 >> ~/.ssh/known_hosts
+          rsync -az --delete \
+            --exclude .git \
+            --exclude .github \
+            -e "ssh -i ~/.ssh/pinakalp_deploy -o IdentitiesOnly=yes" \
+            ./ pinakalpdeploy@103.180.237.81:/opt/pinakalp/backend/
+          ssh -i ~/.ssh/pinakalp_deploy -o IdentitiesOnly=yes pinakalpdeploy@103.180.237.81 /opt/pinakalp/deploy-backend.sh
