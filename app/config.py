@@ -66,32 +66,56 @@ class CorsSettings(BaseSettings):
         return origins
 
 
-class InboxSettings(BaseSettings):
-    """Bearer token for reading and editing stored leads. Empty keeps those routes closed."""
+class SyncSettings(BaseSettings):
+    """Hourly Google Sheets offload + permanent purge settings."""
 
-    INBOX_TOKEN: str = ""
+    SYNC_ENABLED: bool = True
+    SYNC_INTERVAL_SECONDS: int = 3600
+    SYNC_STARTUP_DELAY_SECONDS: int = 60
+    LEAD_RETENTION_HOURS: int = 3
+    SYNC_BATCH_SIZE: int = 200
+    SYNC_JOB_SECRET: str = ""
+    GOOGLE_SHEETS_WEBHOOK_URL: str = ""
+    GOOGLE_SHEETS_WEBHOOK_SECRET: str = ""
+    GOOGLE_SHEET_URL: str = ""
 
     model_config = _base_config
 
+    @property
+    def sheets_configured(self) -> bool:
+        return bool(self.GOOGLE_SHEETS_WEBHOOK_URL and self.GOOGLE_SHEETS_WEBHOOK_SECRET)
+
 
 class NotifySettings(BaseSettings):
-    """Optional lead forwarding. Empty values mean that channel stays off."""
+    """SMTP settings for the PII-free hourly summary email and sync failure alerts."""
 
-    GOOGLE_SHEETS_WEBHOOK_URL: str = ""
     SMTP_HOST: str = ""
     SMTP_PORT: int = 587
     SMTP_EMAIL: str = ""
     SMTP_PASSWORD: str = ""
     SMTP_FROM_NAME: str = "Pinakalp"
-    RESEND_API_KEY: str = ""
     LEAD_NOTIFY_EMAIL: str = ""
-    TELEGRAM_BOT_TOKEN: str = ""
-    TELEGRAM_CHAT_ID: str = ""
 
     model_config = _base_config
+
+    @property
+    def notify_emails(self) -> list[str]:
+        emails: list[str] = []
+        seen: set[str] = set()
+        for raw in self.LEAD_NOTIFY_EMAIL.split(","):
+            addr = raw.strip()
+            key = addr.lower()
+            if addr and key not in seen:
+                seen.add(key)
+                emails.append(addr)
+        return emails
+
+    @property
+    def smtp_configured(self) -> bool:
+        return bool(self.SMTP_HOST and self.notify_emails)
 
 
 db_settings = DatabaseSettings()  # type: ignore[call-arg]
 cors_settings = CorsSettings()  # type: ignore[call-arg]
-inbox_settings = InboxSettings()
+sync_settings = SyncSettings()
 notify_settings = NotifySettings()
